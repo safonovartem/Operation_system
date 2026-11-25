@@ -1,0 +1,315 @@
+
+#include <iostream>
+#include <cstdlib>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <csignal>
+#include <cerrno>
+#include <unistd.h>
+#include <sys/types.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
+#include <sys/sem.h>
+#include <sys/wait.h>
+
+using namespace std;
+
+// Флаг прерывания программы
+volatile sig_atomic_t interrupted = 0;
+
+// Идентификаторы ресурсов
+int shmid = -1;
+int semid = -1;
+
+// Обработчик Ctrl+C
+void handleSignal(int signal) {
+    interrupted = 1;
+}
+
+// Изменение семафора
+bool changeSem(int number, int operation) {
+    struct sembuf op;
+
+    op.sem_num = number;
+    op.sem_op = operation;
+    op.sem_flg = 0;
+
+    while (true) {
+        if (semop(semid, &op, 1) == 0) {
+            return true;
+        }
+
+        if (errno == EINTR && interrupted) {
+            return false;
+        }
+
+        if (errno != EINTR) {
+            perror("semop");
+            return false;
+        }
+    }
+}
+
+// Режим без семафоров
+void workWithoutSem(int* a, int max, int processNumber) {
+    volatile int* shared = a;
+
+    int attempts = 0;
+
+    srand(time(nullptr) ^ getpid());
+
+    cout << "Process #" << processNumber
+         << " started..." << endl;
+
+    while (!interrupted && *shared < max) {
+        attempts++;
+
+        if (*shared >= max) {
+            break;
+        }
+
+        // Первый процесс работает с чётными,
+        // второй — с нечётными значениями
+        if (processNumber == 1 && *shared % 2 == 0) {
+            (*shared)++;
+
+            cout << "Process #1: a = "
+                 << *shared << endl;
+
+            usleep(rand() % 100000);
+        }
+
+        if (processNumber == 2 && *shared % 2 != 0) {
+            (*shared)++;
+
+            cout << "Process #2: a = "
+                 << *shared << endl;
+
+            usleep(rand() % 100000);
+        }
+    }
+
+    cout << "Process #" << processNumber
+         << " attempts = " << attempts << endl;
+}
+
+// Режим с семафорами
+void workWithSem(int* a, int max, int processNumber) {
+    volatile int* shared = a;
+
+    int attempts = 0;
+
+    int mySem = (processNumber == 1) ? 0 : 1;
+    int otherSem = (processNumber == 1) ? 1 : 0;
+
+    cout << "Process #" << processNumber
+         << " started..." << endl;
+
+    while (!interrupted) {
+
+        // Получаем разрешение
+        if (!changeSem(mySem, -1)) {
+            break;
+        }
+
+        attempts++;
+
+        // Проверяем максимальное значение
+        if (*shared >= max) {
+            // Будим второй процесс,
+            // чтобы он тоже мог завершиться
+            changeSem(otherSem, 1);
+            break;
+        }
+
+        // Увеличиваем общую переменную
+        (*shared)++;
+
+        cout << "Process #" << processNumber
+             << ": a = " << *shared << endl;
+
+        // Передаём разрешение другому процессу
+        if (!changeSem(otherSem, 1)) {
+            break;
+        }
+    }
+
+    cout << "Process #" << processNumber
+         << " attempts = " << attempts << endl;
+}
+
+// Ожидание завершения процесса
+void waitForProcess(pid_t pid) {
+    while (waitpid(pid, nullptr, 0) == -1) {
+        if (errno == EINTR) {
+            continue;
+        }
+
+        perror("waitpid");
+        break;
+    }
+}
+
+int main(int argc, char* argv[]) {
+
+    // Проверка аргументов
+    if (argc != 3) {
+        cout << "Usage:" << endl;
+        cout << "./a.out s N - Use semaphore" << endl;
+        cout << "./a.out w N - Do not use semaphore" << endl;
+        return 1;
+    }
+
+    // Проверка режима
+    char mode = argv[1][0];
+
+    if (strlen(argv[1]) != 1 ||
+        (mode != 's' && mode != 'w')) {
+        cout << "Incorrect mode!" << endl;
+        return 1;
+    }
+
+    // Проверка максимального значения
+    char* end;
+    errno = 0;
+    long parsedMax = strtol(argv[2], &end, 10);
+
+    if (errno != 0 || *end != '\0' ||
+        parsedMax < 0 || parsedMax > 1000000) {
+        cout << "Incorrect maximum value!" << endl;
+        return 1;
+    }
+
+    int max = static_cast<int>(parsedMax);
+
+    // Устанавливаем обработчик Ctrl+C
+    signal(SIGINT, handleSignal);
+
+    // Создаём разделяемую память
+    shmid = shmget(IPC_PRIVATE,
+                   sizeof(int),
+                   IPC_CREAT | 0666);
+
+    if (shmid == -1) {
+        perror("shmget");
+        return 1;
+    }
+
+    // Подключаем разделяемую память
+    int* a = (int*)shmat(shmid, nullptr, 0);
+
+    if (a == (void*)-1) {
+        perror("shmat");
+        shmctl(shmid, IPC_RMID, nullptr);
+        return 1;
+    }
+
+    // Инициализируем переменную
+    *a = 0;
+
+    // Если выбран режим с семафорами
+    if (mode == 's') {
+
+        // Создаём два семафора
+        semid = semget(IPC_PRIVATE,
+                       2,
+                       IPC_CREAT | 0666);
+
+        if (semid == -1) {
+            perror("semget");
+            shmdt(a);
+            shmctl(shmid, IPC_RMID, nullptr);
+            return 1;
+        }
+
+        // Изначально оба семафора равны нулю
+        if (semctl(semid, 0, SETVAL, 0) == -1 ||
+            semctl(semid, 1, SETVAL, 0) == -1) {
+            perror("semctl");
+            semctl(semid, 0, IPC_RMID);
+            shmdt(a);
+            shmctl(shmid, IPC_RMID, nullptr);
+            return 1;
+        }
+
+        // Даём разрешение первому процессу
+        if (semctl(semid, 0, SETVAL, 1) == -1) {
+            perror("semctl");
+            semctl(semid, 0, IPC_RMID);
+            shmdt(a);
+            shmctl(shmid, IPC_RMID, nullptr);
+            return 1;
+        }
+    }
+
+    // Создаём первый дочерний процесс
+    pid_t pid1 = fork();
+
+    if (pid1 == -1) {
+        perror("fork");
+        if (semid != -1)
+            semctl(semid, 0, IPC_RMID);
+        shmdt(a);
+        shmctl(shmid, IPC_RMID, nullptr);
+        return 1;
+    }
+
+    if (pid1 == 0) {
+
+        if (mode == 'w')
+            workWithoutSem(a, max, 1);
+        else
+            workWithSem(a, max, 1);
+
+        shmdt(a);
+        exit(0);
+    }
+
+    // Создаём второй дочерний процесс
+    pid_t pid2 = fork();
+
+    if (pid2 == -1) {
+        perror("fork");
+        kill(pid1, SIGINT);
+        waitForProcess(pid1);
+
+        if (semid != -1)
+            semctl(semid, 0, IPC_RMID);
+
+        shmdt(a);
+        shmctl(shmid, IPC_RMID, nullptr);
+        return 1;
+    }
+
+    if (pid2 == 0) {
+
+        if (mode == 'w')
+            workWithoutSem(a, max, 2);
+        else
+            workWithSem(a, max, 2);
+
+        shmdt(a);
+        exit(0);
+    }
+
+    // Родитель ждёт завершения обоих процессов
+    waitForProcess(pid1);
+    waitForProcess(pid2);
+
+    // Выводим конечное значение
+    cout << "a = " << *a << endl;
+
+    // Удаляем набор семафоров
+    if (semid != -1) {
+        semctl(semid, 0, IPC_RMID);
+    }
+
+    // Отключаем и удаляем разделяемую память
+    shmdt(a);
+    shmctl(shmid, IPC_RMID, nullptr);
+
+    cout << "Resources cleaned." << endl;
+
+    return 0;
+}
